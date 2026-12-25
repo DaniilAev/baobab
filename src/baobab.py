@@ -1,6 +1,6 @@
-import asyncio, socket
-from io import BufferedReader
+import asyncio, socket, os
 
+lock = asyncio.Lock()
 
 async def main():
     sock_cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -9,8 +9,10 @@ async def main():
     sock_ser.bind(('0.0.0.0', 43568))
 
     while True:
-        output_file_queue = asyncio.Queue(maxsize= 10)
-        input_queue = asyncio.Queue(maxsize= 10)
+        output_file_queue = asyncio.Queue()
+        input_queue = asyncio.Queue()
+        listener_safe_queue = asyncio.Queue()
+        sender_safe_queue = asyncio.Queue()
         listen_task = None
         sender_task = None
         user_input_manager_task = None
@@ -25,8 +27,7 @@ async def main():
                 try:
                     sock_cli.connect((ip, 43568))
 
-                    listen_task = asyncio.create_task(listener(sock_cli, output_file_queue))
-                    sender_task = asyncio.create_task(sender(sock_cli, input_queue))
+                    conn = sock_cli
 
                 except socket.error:
                     print("Unable to connect to server")
@@ -36,45 +37,75 @@ async def main():
                 sock_ser.listen(1)
                 print("Listening...")
                 conn, addr = sock_ser.accept()
+                print("Connected to", addr)
                 ip = addr[0]
-
-                listen_task = asyncio.create_task(listener(sock_cli, output_file_queue))
-                sender_task = asyncio.create_task(sender(sock_cli, input_queue))
 
             case 2:
                 print("Script is being stopped")
+                conn.close()
                 return
 
+        listen_task = asyncio.create_task(listener(conn, output_file_queue, listener_safe_queue, lock))
+        sender_task = asyncio.create_task(sender(conn, input_queue, sender_safe_queue, lock))
         user_input_manager_task = asyncio.create_task(user_input_manager(input_queue, output_file_queue))
 
-        await asyncio.gather(listen_task, sender_task, user_input_manager_task)
+        try:
+            await asyncio.gather(listen_task, sender_task, user_input_manager_task)
+        except Exception as e:
+            print(f"Error: {e}")
+        finally:
+            #
+            #
+            #
+            pass
 
 
 
-async def listener(sock: socket.socket, output_file_queue: asyncio.Queue):
-    raw_input = await output_file_queue.get()
-    input_type = str(type(raw_input))
 
-    if input_type == "<class '_io.BufferedReader'>":
-        pass
-    elif input_type == "<class 'NoneType'>":
-        return
+async def listener(sock: socket.socket, output_file_queue: asyncio.Queue, safe_queue: asyncio.Queue, lock: asyncio.Lock):
 
-async def sender(sock: socket.socket, input_queue: asyncio.Queue):
+    while True:
+        working_file = None
+        #
+        #
+        #
+        if output_file_queue.qsize() > 0:
+            async with lock:
+                working_file = output_file_queue.get()
+                safe_queue.put_nowait(working_file)
+            #
+            #
+            #
+            async with lock:
+                (await safe_queue.get()).close()
+
+        else:
+            pass
+
+async def sender(sock: socket.socket, input_queue: asyncio.Queue, safe_queue: asyncio.Queue, lock: asyncio.Lock):
 
     while True:
 
         raw_input = await input_queue.get()
         input_type = str(type(raw_input))
+        if input_type == "<class '_io.BufferedReader'>":
+            async with lock:
+                working_file = raw_input
+                safe_queue.put_nowait(working_file)
+            #
+            #
+            #
+            async with lock:
+                (await safe_queue.get()).close()
+                working_file = None
 
-        if input_type == "<class 'str'>":
+        elif input_type == "<class 'str'>":
             pass
-        elif input_type == "<class '_io.BufferedReader'>":
-            pass
-        elif input_type == "<class 'NoneType'>":
-            return
+
+
 
 async def user_input_manager(input_queue: asyncio.Queue, output_file_queue: asyncio.Queue):
+
     while True:
 
         raw_input = await asyncio.to_thread(input, "\n$ ")
@@ -133,9 +164,7 @@ async def user_input_manager(input_queue: asyncio.Queue, output_file_queue: asyn
 
             continue
 
-        await input_queue.put(raw_input)
-
-
+        input_queue.put_nowait(raw_input)
 
 def getmode() -> int:
     while True:
