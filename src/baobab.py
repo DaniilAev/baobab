@@ -1,4 +1,5 @@
 import asyncio, socket, os
+from os import write
 
 lock = asyncio.Lock()
 
@@ -49,16 +50,13 @@ async def main():
         sender_task = asyncio.create_task(sender(conn, input_queue, sender_safe_queue, lock))
         user_input_manager_task = asyncio.create_task(user_input_manager(input_queue, output_file_queue))
 
-        try:
-            await asyncio.gather(listen_task, sender_task, user_input_manager_task)
-        except Exception as e:
-            print(f"Error: {e}")
-        finally:
-            #
-            #
-            #
-            pass
-
+        #try:
+        await asyncio.gather(listen_task, sender_task, user_input_manager_task)
+        #except Exception as e:
+        #    print(f"Error: {e}")
+        #finally:
+        #    conn.close()
+        #    await cleanup(output_file_queue, input_queue, listener_safe_queue, sender_safe_queue)
 
 
 
@@ -66,21 +64,33 @@ async def listener(sock: socket.socket, output_file_queue: asyncio.Queue, safe_q
 
     while True:
         working_file = None
-        #
-        #
-        #
+        prefix = await asyncio.to_thread(sock.recv, 8)
+        if len(prefix) != 8:
+            raise ValueError("Host is not answered")
+        size = int.from_bytes(prefix, "little", signed=False)
+        l = 0
         if output_file_queue.qsize() > 0:
             async with lock:
-                working_file = output_file_queue.get()
+                working_file = await output_file_queue.get()
                 safe_queue.put_nowait(working_file)
-            #
-            #
-            #
+
+            while l != size:
+                data = sock.recv(65535)
+                working_file.write(data)
+                l += len(data)
+                print(l)
             async with lock:
-                (await safe_queue.get()).close()
+                await safe_queue.get()
+                working_file.close()
+
 
         else:
-            pass
+            while l != size:
+                pass
+
+
+
+
 
 async def sender(sock: socket.socket, input_queue: asyncio.Queue, safe_queue: asyncio.Queue, lock: asyncio.Lock):
 
@@ -92,6 +102,7 @@ async def sender(sock: socket.socket, input_queue: asyncio.Queue, safe_queue: as
             async with lock:
                 working_file = raw_input
                 safe_queue.put_nowait(working_file)
+                working_file.read()
             #
             #
             #
@@ -108,7 +119,7 @@ async def user_input_manager(input_queue: asyncio.Queue, output_file_queue: asyn
 
     while True:
 
-        raw_input = await asyncio.to_thread(input, "\n$ ")
+        raw_input = await asyncio.to_thread(input, "$ ")
 
         if raw_input[0] == '!':
 
@@ -220,5 +231,15 @@ def get_ip() -> str:
 
         return ip
 
+
+
+async def cleanup(*args):
+    for queue in args:
+        while queue.qsize() > 0:
+            value = await queue.get()
+            value_type = str(type(value))
+            print(value_type)
+            if value_type == "<class '_io.BufferedReader'>" or value_type == "<class '_io.BufferedWriter'>":
+                value.close()
 
 asyncio.run(main())
