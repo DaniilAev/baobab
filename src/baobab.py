@@ -1,6 +1,5 @@
-import asyncio, socket, time
-import datetime
-
+import asyncio, socket, datetime, os, codecs
+import io
 
 
 class Done(Exception):
@@ -9,27 +8,42 @@ class Done(Exception):
 class ConnError(Exception):
     pass
 
-lock = asyncio.Lock()
+Lock = asyncio.Lock()
 
+greeting = """\
+Baobab.
+    0) Server mode
+    1) Client mode
 
+Write !help for help
+"""
+
+user_help = """\
+When you in the connecting mode:
+    !exit - stop the script
+When you connected:
+    !write_to - create a file in which received data will be written
+    !read_from - send data from the file
+    !stop - close the connection
+    
+    https://github.com/daniilaev/baobab
+"""
 
 async def main():
-    sock_cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock_ser = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock_cli.bind(('0.0.0.0', 43567))
-    sock_ser.bind(('0.0.0.0', 43568))
-
+    print(greeting)
     while True:
         output_file_queue = asyncio.Queue()
         input_queue = asyncio.Queue()
         listener_safe_queue = asyncio.Queue()
         sender_safe_queue = asyncio.Queue()
 
-        mode = getmode()
+        mode = first_user_input_manager()
 
         match mode:
 
             case 0:
+                sock_cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock_cli.bind(('0.0.0.0', 43567))
                 ip = get_ip()
 
                 try:
@@ -42,24 +56,25 @@ async def main():
                     continue
 
             case 1:
+                sock_ser = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock_ser.bind(('0.0.0.0', 43568))
                 sock_ser.listen(1)
                 print("Listening...")
                 conn, addr = sock_ser.accept()
                 print("Connected to", addr)
-                ip = addr[0]
 
             case 2:
                 print("Script is stopped")
-                conn.close()
                 return
-
+            case 3:
+                print(user_help)
         try:
 
             async with asyncio.TaskGroup() as group:
 
-                group.create_task(listener(conn, output_file_queue, listener_safe_queue, lock ))
-                group.create_task(sender(conn, input_queue, sender_safe_queue, lock ))
-                group.create_task(user_input_manager(input_queue, output_file_queue))
+                group.create_task(listener(conn, output_file_queue, listener_safe_queue, Lock ))
+                group.create_task(sender(conn, input_queue, sender_safe_queue, Lock ))
+                group.create_task(second_user_input_manager(input_queue, output_file_queue))
 
         except* Done:
             print("Done")
@@ -77,7 +92,7 @@ async def main():
 
 
 async def listener(sock: socket.socket, output_file_queue: asyncio.Queue, safe_queue: asyncio.Queue, lock: asyncio.Lock):
-
+    dec = codecs.getincrementaldecoder("unicode_escape")("replace")
     while True:
         working_file = None
 
@@ -87,7 +102,6 @@ async def listener(sock: socket.socket, output_file_queue: asyncio.Queue, safe_q
             raise ConnError
 
         size = int.from_bytes(prefix, "little", signed=False)
-
         current_length = 0
         remains = size
 
@@ -97,17 +111,15 @@ async def listener(sock: socket.socket, output_file_queue: asyncio.Queue, safe_q
                 working_file = await output_file_queue.get()
                 safe_queue.put_nowait(working_file)
 
-
-
             while current_length != size:
 
                 if remains < 65535:
                     data = sock.recv(remains)
                 else:
                     data = sock.recv(65535)
-                    remains -= 65535
 
                 length = len(data)
+                remains -= length
 
                 if length == 0:
                     raise ConnError
@@ -115,7 +127,7 @@ async def listener(sock: socket.socket, output_file_queue: asyncio.Queue, safe_q
                 working_file.write(data)
                 current_length += length
 
-            print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Wrote successfully")
+            print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] {size} bytes received and wrote successfully")
 
             async with lock:
                 await safe_queue.get()
@@ -123,7 +135,7 @@ async def listener(sock: socket.socket, output_file_queue: asyncio.Queue, safe_q
 
         else:
 
-            buffer = b''
+            print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Msg: ", end='')
 
             while current_length != size:
 
@@ -131,47 +143,66 @@ async def listener(sock: socket.socket, output_file_queue: asyncio.Queue, safe_q
                     data = sock.recv(remains)
                 else:
                     data = sock.recv(65535)
-                    remains -= 65535
 
                 length = len(data)
-                buffer += data
 
                 if length == 0:
-                    raise ValueError("Host is not answered")
+                    raise ConnError
 
+                remains -= length
                 current_length += length
 
+                print(dec.decode(data), end='')
+
             try:
-                print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Msg: {buffer.decode("unicode_escape")}")
-            except:
-                print("Message is not unicode")
-
-
+                dec.decode(b'', final=True)
+                print()
+            except UnicodeDecodeError:
+                print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Error occurred while decoding ")
+        dec.reset()
 
 async def sender(sock: socket.socket, input_queue: asyncio.Queue, safe_queue: asyncio.Queue, lock: asyncio.Lock):
 
     while True:
 
         raw_input = await input_queue.get()
-        input_type = str(type(raw_input))
-        if input_type == "<class '_io.BufferedReader'>":
+        input_type = type(raw_input)
+        if input_type == io.BufferedReader:
             async with lock:
                 working_file = raw_input
                 safe_queue.put_nowait(working_file)
-                working_file.read()
-            #
-            #
-            #
+            pos = working_file.tell()
+            working_file.seek(0, os.SEEK_END)
+            size = working_file.tell()
+            working_file.seek(pos)
+
+            try:
+                prefix = size.to_bytes(8, "little", signed=False)
+            except OverflowError:
+                print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Error: Can't send more than 16 exabytes.")
+                continue
+
+            sock.sendall(prefix)
+            for i in range(0, size, 65535):
+                data = raw_input.read(65535)
+                sock.sendall(data)
             async with lock:
                 (await safe_queue.get()).close()
                 working_file = None
 
-        elif input_type == "<class 'str'>":
-            pass
+            print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] {size} bytes sent successfully")
+
+        elif input_type == str:
+            data = raw_input.encode("unicode_escape")
+            length = len(data)
+            prefix = length.to_bytes(8, "little", signed=False)
+            sock.sendall(prefix)
+            for i in range(0, length, 65535):
+                sock.sendall(data[i:i + 65535])
 
 
 
-async def user_input_manager(input_queue: asyncio.Queue, output_file_queue: asyncio.Queue):
+async def second_user_input_manager(input_queue: asyncio.Queue, output_file_queue: asyncio.Queue): ###
 
     while True:
         raw_input = await asyncio.to_thread(input, "$ ")
@@ -211,19 +242,24 @@ async def user_input_manager(input_queue: asyncio.Queue, output_file_queue: asyn
 
                     except AssertionError:
 
-                        print("Invalid input")
+                        print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid input")
 
                     except FileNotFoundError:
 
-                        print("File not found")
+                        print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] File not found")
+
+                #case "append to":
 
                 case "stop":
 
                     raise Done
 
+                case "help":
+                    print(user_help)
+
                 case _:
 
-                    print("Invalid input")
+                    print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid input")
 
             continue
 
@@ -231,7 +267,7 @@ async def user_input_manager(input_queue: asyncio.Queue, output_file_queue: asyn
 
 
 
-def getmode() -> int:
+def first_user_input_manager() -> int: ###
     while True:
 
         try:
@@ -243,11 +279,11 @@ def getmode() -> int:
             mode = int(raw_mode)
 
         except ValueError:
-            print("Invalid mode")
+            print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid mode")
             continue
 
         if mode != 0 and mode != 1 and mode != 2:
-            print("Invalid mode")
+            print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid mode")
             continue
 
         break
@@ -256,7 +292,7 @@ def getmode() -> int:
 
 
 
-def get_ip() -> str:
+def get_ip() -> str: ###
     while True:
 
         ip = input("Enter the ip: ")
@@ -280,8 +316,8 @@ def get_ip() -> str:
 
         if valid != 4:
 
-            print("Invalid ip")
-            continue
+            print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid ip")
+            break
 
         return ip
 
@@ -291,8 +327,8 @@ async def cleanup(*args):
     for queue in args:
         while queue.qsize() > 0:
             value = await queue.get()
-            value_type = str(type(value))
-            if value_type == "<class '_io.BufferedReader'>" or value_type == "<class '_io.BufferedWriter'>":
+            value_type = type(value)
+            if value_type == io.BufferedReader or value_type == io.BufferedWriter:
                 value.close()
 
 
