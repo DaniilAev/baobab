@@ -1,5 +1,6 @@
 import asyncio, socket, datetime, os, codecs
 import io
+from asyncio import CancelledError
 
 
 class Done(Exception):
@@ -12,19 +13,24 @@ Lock = asyncio.Lock()
 
 greeting = """\
 Baobab.
-    0) Server mode
-    1) Client mode
+    0) Client mode
+    1) Server mode
 
 Write !help for help
 """
 
 user_help = """\
-When you in the connecting mode:
+When you choose the mode:
     !exit - stop the script
+    !help - usage information
 When you connected:
     !write_to - create a file in which received data will be written
     !read_from - send data from the file
-    !stop - close the connection
+    !exit - close the connection
+When you choose the IP:
+    !exit - stop the choosing
+    !help - usage information
+
     
     https://github.com/daniilaev/baobab
 """
@@ -44,30 +50,43 @@ async def main():
             case 0:
                 sock_cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 sock_cli.bind(('0.0.0.0', 43567))
-                ip = get_ip()
+                ip = third_user_input_manager()
+                if ip == 0:
+                    print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Stopped")
+                    continue
 
                 try:
                     sock_cli.connect((ip, 43568))
                     conn = sock_cli
+                    print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Connected")
 
                 except socket.error:
 
-                    print("Unable to connect to server")
+                    print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Unable to connect to server")
                     continue
 
             case 1:
                 sock_ser = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 sock_ser.bind(('0.0.0.0', 43568))
                 sock_ser.listen(1)
-                print("Listening...")
-                conn, addr = sock_ser.accept()
-                print("Connected to", addr)
+                print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Listening...")
+                need_to_continue = False
+                try:
+                    async with asyncio.TaskGroup() as group:
+                        accept_task = group.create_task(asyncio.to_thread(sock_ser.accept))
+                        conn, addr = await accept_task
+                except* Done:
+                    need_to_continue = True
+                except* CancelledError:
+                    pass
+                if need_to_continue:
+                    continue
+                print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Connected to {addr[0]}")
 
             case 2:
-                print("Script is stopped")
+                print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Script is stopped")
                 return
-            case 3:
-                print(user_help)
+
         try:
 
             async with asyncio.TaskGroup() as group:
@@ -77,13 +96,13 @@ async def main():
                 group.create_task(second_user_input_manager(input_queue, output_file_queue))
 
         except* Done:
-            print("Done")
+            print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Done")
 
         except* ConnError:
-            print("Connection aborted")
+            print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Connection aborted")
 
         except* socket.error:
-            print("Connection aborted")
+            print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Connection aborted")
 
         finally:
             conn.close()
@@ -96,10 +115,19 @@ async def listener(sock: socket.socket, output_file_queue: asyncio.Queue, safe_q
     while True:
         working_file = None
 
-        prefix = await asyncio.to_thread(sock.recv, 8)
+        current_length = 0
+        remains = 8
+        prefix = b''
+        while current_length != 8:
+            data = await asyncio.to_thread(sock.recv, remains)
+            length = len(data)
+            if length == 0:
+                raise ConnError
+            prefix += data
+            current_length += length
+            remains -= length
 
-        if len(prefix) != 8:
-            raise ConnError
+
 
         size = int.from_bytes(prefix, "little", signed=False)
         current_length = 0
@@ -205,14 +233,19 @@ async def sender(sock: socket.socket, input_queue: asyncio.Queue, safe_queue: as
 async def second_user_input_manager(input_queue: asyncio.Queue, output_file_queue: asyncio.Queue): ###
 
     while True:
-        raw_input = await asyncio.to_thread(input, "$ ")
+        user_input_task = asyncio.to_thread(input, "$ ")
+        user_input = await user_input_task
 
-        if raw_input[0] == '!':
+        if len(user_input) == 0:
+            print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid input")
+            continue
 
-            lexemes = raw_input[1:].split()
+        if user_input[0] == '!':
+
+            lexemes = user_input[1:].split()
 
             if len(lexemes) == 0:
-                print("Invalid input")
+                print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid input")
                 continue
 
             match lexemes[0]:
@@ -227,11 +260,11 @@ async def second_user_input_manager(input_queue: asyncio.Queue, output_file_queu
 
                     except AssertionError:
 
-                        print("Invalid input")
+                        print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid input")
 
                     except FileNotFoundError:
 
-                        print("File not found")
+                        print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] File not found")
 
                 case "write_to":
 
@@ -250,8 +283,7 @@ async def second_user_input_manager(input_queue: asyncio.Queue, output_file_queu
 
                 #case "append to":
 
-                case "stop":
-
+                case "exit":
                     raise Done
 
                 case "help":
@@ -263,63 +295,87 @@ async def second_user_input_manager(input_queue: asyncio.Queue, output_file_queu
 
             continue
 
-        input_queue.put_nowait(raw_input)
+        input_queue.put_nowait(user_input)
 
 
 
-def first_user_input_manager() -> int: ###
+def first_user_input_manager():
     while True:
-
-        try:
-            raw_mode = input("Enter the mode: ")
-
-            if raw_mode == "!exit":
-                return 2
-
-            mode = int(raw_mode)
-
-        except ValueError:
+        user_input = input("Enter the mode: ")
+        if len(user_input) == 0:
             print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid mode")
             continue
+        if user_input[0] == '!':
+            lexemes = user_input[1:].split()
+            if len(lexemes) != 1:
+                print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid input")
+                continue
+            match lexemes[0]:
+                case "exit":
+                     return 2
+                case "help":
+                    print(user_help)
+                    continue
+                case _:
+                    print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid input")
+                    continue
+        match user_input:
+            case "0":
+                return 0
+            case "1":
+                return 1
+            case _:
+                print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid input")
 
-        if mode != 0 and mode != 1 and mode != 2:
-            print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid mode")
-            continue
-
-        break
-
-    return mode
 
 
-
-def get_ip() -> str: ###
+def third_user_input_manager():
     while True:
 
-        ip = input("Enter the ip: ")
+        user_input = input("Enter the IP: ")
 
-        if ip == "localhost":
+        if len(user_input) == 0:
+            print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid IP")
+            continue
+
+        if user_input[0] == '!':
+            lexemes = user_input[1:].split()
+
+            if len(lexemes) == 0:
+                print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid input")
+                continue
+
+            if (len(lexemes)) == 1:
+                match lexemes[0]:
+                    case "exit":
+                        return 0
+
+                    case "help":
+                        print(user_help)
+                        continue
+
+                    case _:
+                        print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid input")
+
+        if user_input == 'localhost' or user_input == 'local':
             return "localhost"
 
+        ip_bytes = user_input.split(".")
+        if len(ip_bytes) != 4:
+            print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid IP")
+            continue
         valid = 0
-
-        for byte in ip.split('.'):
-
+        for byte in ip_bytes:
             try:
-
                 if 0 <= int(byte) <= 255:
-
                     valid += 1
-
             except ValueError:
-
-                pass
-
-        if valid != 4:
-
-            print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid ip")
-            break
-
-        return ip
+                break
+        if valid == 4:
+            return user_input
+        else:
+            print(f"[{datetime.datetime.now().strftime("%d.%m.%Y %H:%M:%S")}] Invalid IP")
+            continue
 
 
 
@@ -330,6 +386,7 @@ async def cleanup(*args):
             value_type = type(value)
             if value_type == io.BufferedReader or value_type == io.BufferedWriter:
                 value.close()
+
 
 
 asyncio.run(main())
